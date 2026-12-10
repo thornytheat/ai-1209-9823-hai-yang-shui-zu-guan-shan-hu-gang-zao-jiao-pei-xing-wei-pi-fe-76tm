@@ -6,7 +6,12 @@ import hashlib
 import json
 from typing import Any, Mapping, Sequence
 
-from reef_tank_biotope.aquarium_wal_store import AquariumWalStore, OptimisticConflictError, RevisionSnapshot
+from reef_tank_biotope.aquarium_wal_store import (
+    AquariumWalStore,
+    CommitVoidedError,
+    OptimisticConflictError,
+    RevisionSnapshot,
+)
 from reef_tank_biotope.biotope_rank_step import (
     BiotopeRankStepper,
     RankerPolicy,
@@ -124,9 +129,49 @@ class ReefBiotopePipeline:
         cutoff_day: int,
         raw_candidates: Sequence[Mapping[str, Any] | ColonyCandidate],
         microbatch_size: int = 4,
+        expected_fence_epoch: int | None = None,
+        fence_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """Commit one sharded microbatch cycle atomically with exact alignment and WAL fencing."""
+        """Commit one sharded microbatch cycle atomically with exact alignment and WAL fencing.
+
+        External version adjudication
+        -----------------------------
+        After a rollback the tank's ``fence_epoch`` is monotonically incremented
+        and the active revision pointer moves back. A lagging writer that captured
+        the pre-rollback version must echo that observed fence token via
+        ``expected_fence_epoch`` (or the ``fence_epoch`` alias, matching the HTTP
+        JSON field). The token is enforced against the authoritative WAL fence:
+        a stale epoch (even when the revision number coincides with the restored
+        checkpoint) raises :class:`OptimisticConflictError` and nothing is
+        persisted. Omitting the token keeps the legacy same-process behaviour of
+        fencing against the runtime's current epoch; the explicit
+        ``expected_revision`` optimistic check still applies.
+        """
         snap = self._sync_tank_runtime(tank_id)
+        if expected_fence_epoch is None and fence_epoch is not None:
+            expected_fence_epoch = fence_epoch
+        enforced_fence_epoch = snap.fence_epoch if expected_fence_epoch is None else int(expected_fence_epoch)
+        if enforced_fence_epoch < 0:
+            raise ValueError("expected_fence_epoch must be a non-negative integer")
+        # A replay of a terminal (rollback-voided/retracted) key is classified as
+        # a voided replay before token staleness so callers always get the canonical
+        # "use a new key" receipt; the WAL transaction repeats the check authoritatively.
+        stored_status = self._store.get_commit_status(tank_id, idempotency_key)
+        if stored_status in ("rolled_back", "retracted"):
+            raise CommitVoidedError(
+                f"Idempotency key {idempotency_key!r} is terminal status {stored_status!r} for tank "
+                f"{tank_id!r}; its branch is no longer active after rollback/retraction. Resubmit the "
+                "batch with a new idempotency_key and the current expected_revision/fence_epoch."
+            )
+        if expected_fence_epoch is not None and enforced_fence_epoch != snap.fence_epoch:
+            # Fast fail before the expensive alignment work; the WAL transaction
+            # repeats the check authoritatively under BEGIN IMMEDIATE.
+            raise OptimisticConflictError(
+                f"Fence epoch mismatch for tank {tank_id!r}: "
+                f"expected={enforced_fence_epoch}, active={snap.fence_epoch}. "
+                "The captured version predates the latest rollback fence; refresh "
+                "the revision/fence token and resubmit under a new idempotency key."
+            )
         candidates = [c if isinstance(c, ColonyCandidate) else candidate_from_mapping(c) for c in raw_candidates]
         batch_accs, mb_count, serialized = self._reduce_candidates(tank_id, cutoff_day, candidates, microbatch_size)
         payload_digest = self._compute_payload_digest(tank_id, cutoff_day, serialized)
@@ -147,7 +192,7 @@ class ReefBiotopePipeline:
             tank_id=tank_id,
             idempotency_key=idempotency_key,
             expected_revision=expected_revision,
-            expected_fence_epoch=snap.fence_epoch,
+            expected_fence_epoch=enforced_fence_epoch,
             payload_digest=payload_digest,
             guild_ids=sorted(batch_accs.keys()),
             shard_payload=serialized,
@@ -215,6 +260,30 @@ class ReefBiotopePipeline:
                 for h in self._store.list_holds(tank_id)
             ],
         }
+
+    def cleanup_invalid_holds(self, tank_id: str | None = None) -> dict[str, Any]:
+        """Release stale bleach holds on rollback-invalidated branches.
+
+        Holds bound to revisions with ``is_active = 0`` (or missing revisions)
+        are soft-deactivated; holds on the active/valid branch are retained so
+        quarantine isolation stays in force. Returns an audit summary.
+        """
+        report = self._store.release_invalid_holds(tank_id=tank_id)
+        return {
+            "tank_id": report.tank_id,
+            "released_count": report.released_count,
+            "released_hold_ids": list(report.released_hold_ids),
+            "remaining_active_count": report.remaining_active_count,
+            "invalid_revision_count": report.invalid_revision_count,
+            "criteria": report.criteria,
+        }
+
+    # Operator-facing aliases matching the incident vocabulary ("release pending holds").
+    release_invalid_holds = cleanup_invalid_holds
+    cleanup_holds = cleanup_invalid_holds
+    release_holds = cleanup_invalid_holds
+    cleanup_stale_holds = cleanup_invalid_holds
+    release_stale_holds = cleanup_invalid_holds
 
     def rollback(self, tank_id: str, target_revision: int, reason: str = "operator_rollback") -> dict[str, Any]:
         """Roll back to target_revision and fence all downstream accumulators across modules."""
@@ -307,6 +376,66 @@ class ReefBiotopePipeline:
             except RevisionFenceError:
                 ranker_rejected_stale = True
 
+            # --- Incident hardening: voided old supplement replay + stale fence ---
+            # Re-executing the same rollback-voided supplement key must not yield
+            # a success receipt and must not book a second revision.
+            voided_replay_rejected = False
+            try:
+                sim.commit_batch(
+                    "replay-tank", "k-2", c1["revision_id"], cutoff_day, second_half, microbatch_size=3
+                )
+            except OptimisticConflictError:
+                voided_replay_rejected = True
+            replay_commit_count = sim.store._conn.execute(
+                "SELECT COUNT(*) AS c FROM biotope_commits WHERE tank_id = 'replay-tank' AND idempotency_key = 'k-2';",
+            ).fetchone()["c"]
+            replay_active_rev = sim.store.get_active_snapshot("replay-tank").revision_id
+
+            # A lagging write carrying the PRE-rollback fence token is rejected even
+            # though its expected revision coincides with the restored checkpoint.
+            stale_fence_rejected = False
+            try:
+                sim.commit_batch(
+                    "replay-tank", "k-late-fence", c1["revision_id"], cutoff_day, second_half,
+                    microbatch_size=3, expected_fence_epoch=rb["previous_fence_epoch"],
+                )
+            except OptimisticConflictError:
+                stale_fence_rejected = True
+
+            # Legitimate re-submission of the old supplement content under a NEW
+            # key and the CURRENT fence restores the exact pre-rollback cumulative
+            # digest (split/batch parity across rollback).
+            resub = sim.commit_batch(
+                "replay-tank", "k-resubmit-post-rb", c1["revision_id"], cutoff_day, second_half,
+                microbatch_size=3, expected_fence_epoch=rb["new_fence_epoch"],
+            )
+            rollback_resubmit_digest_match = resub["guild_digest"] == c2["guild_digest"]
+            rollback_resubmit_weights_match = list(resub["weights"]) == list(c2["weights"])
+
+            # Hold reaping: the rev-2 quarantine holds belong to the invalidated
+            # branch and are released; the rev-3 quarantine on the re-submitted
+            # valid branch and the rollback audit hold on rev-1 must survive.
+            invalidated_rev_set = set(rb["invalidated_revisions"])
+            stale_hold_ids = [
+                h.hold_id
+                for h in sim.store.list_holds("replay-tank")
+                if h.active and h.revision_id in invalidated_rev_set
+            ]
+            cleanup = sim.cleanup_invalid_holds("replay-tank")
+            invalid_holds_released = bool(stale_hold_ids) and all(
+                hid in cleanup["released_hold_ids"] for hid in stale_hold_ids
+            )
+            active_holds_after = sim.store.list_holds("replay-tank", active_only=True)
+            valid_branch_isolation_preserved = (
+                all(h.revision_id not in invalidated_rev_set for h in active_holds_after)
+                and any(
+                    h.guild_id == "bleach_hotspot" and h.revision_id == resub["revision_id"] and h.active
+                    for h in active_holds_after
+                )
+                and any(h.severity == "rollback" and h.active for h in active_holds_after)
+            )
+            cleanup_idempotent = sim.cleanup_invalid_holds("replay-tank")["released_count"] == 0
+
             ret_a = sim.commit_batch("retract-tank", "rk-1", 0, cutoff_day, first_half, microbatch_size=2)
             sim.commit_batch("retract-tank", "rk-2", ret_a["revision_id"], cutoff_day, second_half, microbatch_size=2)
             retraction = sim.retract_batch("retract-tank", "rk-2", reason="late_quarantine_alert")
@@ -319,6 +448,14 @@ class ReefBiotopePipeline:
                 "drift_gate_rejected_stale_epoch": gate_rejected_stale,
                 "rank_stepper_rejected_stale_accumulator": ranker_rejected_stale,
                 "exact_late_retraction_matches_clean_state": exact_retraction_match,
+                "voided_branch_replay_rejected": voided_replay_rejected,
+                "voided_replay_not_rebooked": replay_commit_count == 1 and replay_active_rev == rb["restored_revision"],
+                "stale_external_fence_rejected": stale_fence_rejected,
+                "rollback_resubmit_matches_original_batch": rollback_resubmit_digest_match,
+                "rollback_resubmit_weights_match": rollback_resubmit_weights_match,
+                "invalid_holds_released": invalid_holds_released,
+                "valid_branch_isolation_preserved": valid_branch_isolation_preserved,
+                "hold_cleanup_idempotent": cleanup_idempotent,
             }
             return {
                 "parity": {

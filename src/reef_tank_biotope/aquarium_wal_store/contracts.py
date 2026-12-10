@@ -10,6 +10,22 @@ class OptimisticConflictError(RuntimeError):
     """Raised when BEGIN IMMEDIATE detects a concurrent revision or fence mismatch."""
 
 
+class CommitVoidedError(OptimisticConflictError):
+    """Raised when an idempotency key replays a commit invalidated by rollback/retraction.
+
+    The referenced branch is terminal (``rolled_back`` or ``retracted``), so the
+    replay must not receive a fresh success receipt against the dead branch. The
+    caller must mint a new idempotency key and submit against the current fence.
+    """
+
+
+# Backwards-friendly aliases for callers that name the exception after the record state.
+VoidedCommitError = CommitVoidedError
+VoidedBranchError = CommitVoidedError
+RolledBackCommitError = CommitVoidedError
+TerminalCommitError = CommitVoidedError
+
+
 class IdempotencyConflictError(ValueError):
     """Raised when an idempotency key is reused with a conflicting payload digest."""
 
@@ -88,3 +104,15 @@ class RollbackReceipt:
     invalidated_commits: tuple[str, ...]
     restored_snapshot: RevisionSnapshot
     reason: str
+
+
+@dataclass(frozen=True)
+class HoldCleanupReport:
+    """Result of sweeping active bleach holds bound to rollback-invalidated revisions."""
+
+    tank_id: str | None
+    released_hold_ids: tuple[int, ...]
+    released_count: int
+    remaining_active_count: int
+    invalid_revision_count: int
+    criteria: str = "holds bound to revisions with is_active=0 or missing revisions"

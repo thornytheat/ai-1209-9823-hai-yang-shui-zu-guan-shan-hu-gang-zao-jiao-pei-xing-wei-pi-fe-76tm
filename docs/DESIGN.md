@@ -45,6 +45,8 @@ Cross-module dependencies only target public facades (`__init__.py`, `contracts.
 - Microbatch gradients are accumulated in exact `Fraction` sums and divided by total accumulated weight once per logical optimizer step, making updates invariant to microbatch granularity.
 - L2 gradient norm clipping uses overflow-safe `math.hypot`, followed by inverse-maturation learning-rate decay and single-application weight decay.
 - `aquarium_wal_store` runs SQLite in WAL mode with `BEGIN IMMEDIATE` optimistic concurrency checks, idempotent commit deduplication, and atomic rollback that increments a monotonic `fence_epoch`. Incrementing `fence_epoch` isolates stale in-flight accumulators across `bleach_drift_gate`, `biotope_rank_step`, and `coral_guild_reduce`.
+- External writers echo the observed `(expected_revision, expected_fence_epoch)` version token on commit; the WAL enforces both inside the write transaction, so a lagging write captured before a rollback is rejected with `OptimisticConflictError` even when its revision number matches the restored checkpoint. Idempotent replay of a key whose lifecycle is terminal (`rolled_back`/`retracted`) raises `CommitVoidedError` (an `OptimisticConflictError` subclass) instead of returning a success receipt for the dead branch; live-key replays still deduplicate to the original receipt.
+- `bleach_holds` are soft-released by the bounded, idempotent `release_invalid_holds` sweep: only holds bound to revisions with `is_active = 0` (rollback-detached branches) or missing revision rows are deactivated, while quarantine/audit holds on the active branch (including a fresh quarantine recorded after a fence-correct resubmission) remain active and keep their isolation.
 
 ## 3. Phase-2 Extension Opportunities
 

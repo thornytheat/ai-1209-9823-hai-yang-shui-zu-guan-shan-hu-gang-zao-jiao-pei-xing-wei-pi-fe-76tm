@@ -171,6 +171,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("fault-replay", help="Run 6-topology parity and concurrency/retraction fault replay.")
 
+    holds_p = sub.add_parser(
+        "cleanup-holds",
+        help="Release active bleach holds bound to rollback-invalidated revisions.",
+    )
+    holds_p.add_argument("--tank", type=str, default=None, help="Limit cleanup to one tank (default: all tanks).")
+    holds_p.add_argument("--db", type=str, default=":memory:", help="SQLite WAL database path.")
+
     serve_p = sub.add_parser("serve", help="Start stdlib ThreadingHTTPServer API.")
     serve_p.add_argument("--host", type=str, default="127.0.0.1", help="Bind host address.")
     serve_p.add_argument("--port", type=int, default=8080, help="Bind TCP port.")
@@ -193,6 +200,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run_fault_replay_command()
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result.get("all_checks_passed") else 1
+    if args.command == "cleanup-holds":
+        pipeline = ReefBiotopePipeline(db_path=args.db)
+        try:
+            report = pipeline.cleanup_invalid_holds(args.tank)
+            print(json.dumps({"mode": "cleanup-holds", **report}, indent=2, sort_keys=True))
+            return 0
+        finally:
+            pipeline.close()
     if args.command == "serve":
         pipeline = ReefBiotopePipeline(db_path=args.db)
         server = create_http_server(host=args.host, port=args.port, pipeline=pipeline)

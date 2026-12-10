@@ -11,6 +11,8 @@ from typing import Any, Iterable, Sequence
 from reef_tank_biotope.aquarium_wal_store.contracts import (
     BleachHoldRecord,
     CommitBatchRecord,
+    CommitVoidedError,
+    HoldCleanupReport,
     IdempotencyConflictError,
     OptimisticConflictError,
     RetractionReceipt,
@@ -127,6 +129,81 @@ class AquariumWalStore:
             ).fetchall()
             return [(str(r["idempotency_key"]), list(json.loads(str(r["shard_payload_json"])))) for r in rows]
 
+    def get_commit_status(self, tank_id: str, idempotency_key: str) -> str | None:
+        """Return the lifecycle status of an idempotency key for a tank, or None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT status FROM biotope_commits WHERE idempotency_key = ? AND tank_id = ?;",
+                (idempotency_key, tank_id),
+            ).fetchone()
+            return None if row is None else str(row["status"])
+
+    def release_invalid_holds(self, tank_id: str | None = None) -> HoldCleanupReport:
+        """Soft-release active holds bound to revisions invalidated by rollback.
+
+        A hold is stale exactly when its owning ``aquarium_revisions`` row is
+        marked ``is_active = 0`` (the branch detached by a rollback) or the
+        revision row is missing (orphaned audit record). Holds on revisions still
+        flagged active -- the live pointer, its restored checkpoint, and any
+        quarantine recorded on the valid branch -- are preserved so the isolation
+        they represent keeps working. The operation is idempotent and bounded by
+        the number of hold rows; it never touches shard payloads.
+        """
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE;")
+            try:
+                tank_clause = "AND h.tank_id = ?" if tank_id is not None else ""
+                params: list[Any] = [] if tank_id is None else [tank_id]
+                rows = cur.execute(
+                    f"""
+                    SELECT h.hold_id AS hold_id
+                    FROM bleach_holds h
+                    LEFT JOIN aquarium_revisions r
+                      ON r.tank_id = h.tank_id AND r.revision_id = h.revision_id
+                    WHERE h.active = 1
+                      AND (r.revision_id IS NULL OR r.is_active = 0)
+                      {tank_clause}
+                    ORDER BY h.hold_id ASC;
+                    """,
+                    params,
+                ).fetchall()
+                released_ids = tuple(int(r["hold_id"]) for r in rows)
+                if released_ids:
+                    cur.executemany(
+                        "UPDATE bleach_holds SET active = 0 WHERE hold_id = ? AND active = 1;",
+                        [(hold_id,) for hold_id in released_ids],
+                    )
+                remaining_row = cur.execute(
+                    "SELECT COUNT(*) AS c FROM bleach_holds WHERE active = 1"
+                    + (" AND tank_id = ?;" if tank_id is not None else ";"),
+                    params,
+                ).fetchone()
+                invalid_rev_row = cur.execute(
+                    "SELECT COUNT(*) AS c FROM aquarium_revisions WHERE is_active = 0"
+                    + (" AND tank_id = ?;" if tank_id is not None else ";"),
+                    params,
+                ).fetchone()
+                cur.execute("COMMIT;")
+                return HoldCleanupReport(
+                    tank_id=tank_id,
+                    released_hold_ids=released_ids,
+                    released_count=len(released_ids),
+                    remaining_active_count=int(remaining_row["c"]),
+                    invalid_revision_count=int(invalid_rev_row["c"]),
+                )
+            except Exception:
+                cur.execute("ROLLBACK;")
+                raise
+
+    # Descriptive aliases for operator/maintenance callers.
+    cleanup_invalid_holds = release_invalid_holds
+    purge_invalid_holds = release_invalid_holds
+    cleanup_holds = release_invalid_holds
+    release_holds = release_invalid_holds
+    cleanup_stale_holds = release_invalid_holds
+    release_stale_holds = release_invalid_holds
+
     def commit_revision(
         self,
         tank_id: str,
@@ -154,6 +231,19 @@ class AquariumWalStore:
                 if existing is not None:
                     if str(existing["tank_id"]) != tank_id or str(existing["payload_digest"]) != payload_digest:
                         raise IdempotencyConflictError(f"Idempotency key {idempotency_key!r} bound to conflicting payload")
+                    stored_status = str(existing["status"])
+                    if stored_status != "committed":
+                        # The batch's branch was voided by a rollback (or explicitly
+                        # retracted). Replaying the same old supplement order must not
+                        # receive a success receipt for the dead branch and must not
+                        # book again; the caller has to resubmit under a new key with
+                        # the current revision/fence token.
+                        raise CommitVoidedError(
+                            f"Idempotency key {idempotency_key!r} is terminal status "
+                            f"{stored_status!r} for tank {tank_id!r}; its branch is no longer "
+                            "active after rollback/retraction. Resubmit the batch with a new "
+                            "idempotency_key and the current expected_revision/fence_epoch."
+                        )
                     rev_id = int(existing["revision_id"])
                     snap_row = cur.execute("SELECT * FROM aquarium_revisions WHERE tank_id = ? AND revision_id = ?;", (tank_id, rev_id)).fetchone()
                     cur.execute("COMMIT;")

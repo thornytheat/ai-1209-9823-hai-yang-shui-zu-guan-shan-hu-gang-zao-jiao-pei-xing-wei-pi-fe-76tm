@@ -24,6 +24,9 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/reef/revisions", "summary": "Inspect tank revisions and holds"},
     {"method": "POST", "path": "/api/v1/reef/rollback", "summary": "Roll back tank revision with fresh fence"},
     {"method": "POST", "path": "/api/v1/reef/retract", "summary": "Retract committed shard via exact subtraction"},
+    {"method": "POST", "path": "/api/v1/reef/holds/cleanup", "summary": "Release holds on rollback-invalidated revisions"},
+    {"method": "POST", "path": "/api/v1/reef/holds/release", "summary": "Alias for /api/v1/reef/holds/cleanup"},
+    {"method": "POST", "path": "/api/v1/reef/holds", "summary": "Hold cleanup action alias (POST sweeps invalid holds)"},
 )
 
 
@@ -70,7 +73,20 @@ class ReefApiRouter:
             if upper_method == "POST" and path == "/api/v1/reef/commit":
                 tank_id = str(payload["tank_id"])
                 idempotency_key = str(payload["idempotency_key"])
-                expected_revision = int(payload.get("expected_revision", 0))
+                if "expected_revision" not in payload or payload["expected_revision"] is None:
+                    return int(HTTPStatus.BAD_REQUEST), {
+                        "error": "expected_revision is required; read the active revision from "
+                        "GET /api/v1/reef/revisions before committing",
+                        "error_type": "MissingVersionError",
+                    }
+                expected_revision = int(payload["expected_revision"])
+                # Strict external version token: clients echo the fence_epoch
+                # observed from GET /revisions or a prior commit receipt. Both the
+                # canonical ``expected_fence_epoch`` name and the resource-style
+                # ``fence_epoch`` alias are accepted. A stale token after rollback
+                # yields 409 instead of letting the old write penetrate.
+                raw_fence = payload.get("expected_fence_epoch", payload.get("fence_epoch"))
+                expected_fence_epoch = None if raw_fence is None else int(raw_fence)
                 cutoff_day = int(payload.get("cutoff_day", 60))
                 microbatch_size = int(payload.get("microbatch_size", 4))
                 candidates = payload.get("candidates", [])
@@ -83,6 +99,7 @@ class ReefApiRouter:
                     cutoff_day=cutoff_day,
                     raw_candidates=candidates,
                     microbatch_size=microbatch_size,
+                    expected_fence_epoch=expected_fence_epoch,
                 )
                 return int(HTTPStatus.OK), result
 
@@ -107,6 +124,15 @@ class ReefApiRouter:
                     reason=reason,
                 )
                 return int(HTTPStatus.OK), result
+
+            if upper_method == "POST" and path in (
+                "/api/v1/reef/holds/cleanup",
+                "/api/v1/reef/holds/release",
+                "/api/v1/reef/holds",
+            ):
+                raw_tank = payload.get("tank_id")
+                tank_id = None if raw_tank is None or not str(raw_tank).strip() else str(raw_tank)
+                return int(HTTPStatus.OK), self._pipeline.cleanup_invalid_holds(tank_id)
 
             return int(HTTPStatus.NOT_FOUND), {"error": f"Unknown route: {upper_method} {path}"}
         except (OptimisticConflictError, IdempotencyConflictError, StaleRevisionError, RevisionFenceError) as exc:

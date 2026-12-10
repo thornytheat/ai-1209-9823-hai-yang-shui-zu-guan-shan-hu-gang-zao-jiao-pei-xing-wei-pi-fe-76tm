@@ -37,15 +37,37 @@ Request JSON:
   "tank_id": "atoll-lagoon-01",
   "idempotency_key": "cycle-2026-001",
   "expected_revision": 0,
+  "expected_fence_epoch": 0,
   "cutoff_day": 45,
   "microbatch_size": 3,
   "candidates": []
 }
 ```
+
+Version fencing (post-rollback hardening): every tank carries a monotonic
+`fence_epoch` that is incremented atomically by `POST /api/v1/reef/rollback`.
+Clients MUST echo the `fence_epoch` they observed from `GET /api/v1/reef/revisions`
+(or from a previous commit receipt) as `expected_fence_epoch` (the resource-style
+alias `fence_epoch` is accepted as well). The server enforces
+`(expected_revision, expected_fence_epoch)` inside the `BEGIN IMMEDIATE`
+transaction: a stale epoch after a rollback is rejected with `409 Conflict` even
+when the revision number coincides with the restored checkpoint, so lagging old
+writes cannot penetrate the rolled-back branch. Requests that omit the fence
+token keep the legacy same-process behaviour (the `expected_revision` optimistic
+check is still enforced); new external integrations should always send the token.
+
+Idempotency lifecycle: repeating the same `idempotency_key` with the same payload
+digest while the stored commit is `committed` returns the original receipt with
+`deduplicated: true` and never books a second revision. If the stored key is in a
+terminal `rolled_back` (or `retracted`) state, the replay returns `409 Conflict`
+with `error_type: "CommitVoidedError"` instead of a success receipt; the batch
+content must be resubmitted under a fresh idempotency key against the current
+revision/fence.
+
 Responses:
 - `200 OK`: Commit metadata (`revision_id`, `fence_epoch`, `deduplicated`, `guild_digest`, `weights`, `quarantined_guilds`, `effective_weights`).
-- `400 Bad Request`: Malformed JSON or missing/invalid fields.
-- `409 Conflict`: Optimistic concurrency mismatch, stale revision/fence, or idempotency key reused with conflicting payload digest.
+- `400 Bad Request`: Malformed JSON, missing `tank_id`/`idempotency_key`, missing `expected_revision` (the server no longer silently defaults it to `0`), or invalid field types.
+- `409 Conflict`: Optimistic concurrency mismatch, stale revision/fence, voided/retracted idempotency key replay, or idempotency key reused with conflicting payload digest.
 
 ### `GET /api/v1/reef/revisions?tank_id=<tank_id>`
 Returns `200 OK` with `active_revision`, `fence_epoch`, `active_weights`, `revisions[]`, and `holds[]`.
@@ -57,6 +79,22 @@ Returns `200 OK` with `from_revision`, `restored_revision`, `previous_fence_epoc
 ### `POST /api/v1/reef/retract`
 Request JSON: `{"tank_id": "...", "idempotency_key": "...", "reason": "..."}`.
 Returns `200 OK` with `retracted_guilds`, `removed_empty_guilds`, `retracted_colony_count`, `remaining_colonies`, and `post_retraction_digest`. Returns `404` if commit key is unknown or `409` if already retracted/rolled back.
+
+### `POST /api/v1/reef/holds/cleanup` (alias `/api/v1/reef/holds/release`)
+Request JSON: `{"tank_id": "..."}` (`tank_id` optional; omitted sweeps every tank).
+Soft-releases (`bleach_holds.active = 0`) every active hold bound to a revision
+whose `aquarium_revisions.is_active = 0` (the branches detached by rollback) or
+whose revision row is missing. Holds on revisions still flagged active -- the
+restored checkpoint, the live pointer, and quarantine records on the valid
+branch -- are preserved, so branch isolation is not weakened. The sweep is
+atomic, idempotent, and bounded by the hold count. Returns `200 OK` with
+`tank_id`, `released_count`, `released_hold_ids`, `remaining_active_count`,
+`invalid_revision_count`, and `criteria`. Equivalent library/CLI surfaces:
+`AquariumWalStore.release_invalid_holds(tank_id=None)` (aliases
+`cleanup_invalid_holds`, `purge_invalid_holds`),
+`ReefBiotopePipeline.cleanup_invalid_holds(tank_id=None)` (alias
+`release_invalid_holds`), and
+`python3 -m reef_tank_biotope.cli cleanup-holds [--tank <id>] [--db <path>]`.
 
 ## 3. SQLite WAL Tables (`aquarium_wal_store`)
 
@@ -70,6 +108,7 @@ Returns `200 OK` with `retracted_guilds`, `removed_empty_guilds`, `retracted_col
 - `python3 -m reef_tank_biotope.cli demo`
 - `python3 -m reef_tank_biotope.cli bench --items 240 --batches 12`
 - `python3 -m reef_tank_biotope.cli fault-replay`
+- `python3 -m reef_tank_biotope.cli cleanup-holds [--tank <tank_id>] [--db <path>]`
 - `python3 -m reef_tank_biotope.cli serve --host 127.0.0.1 --port 8080 --db :memory:`
 
 ## 5. Future Contract Extensions

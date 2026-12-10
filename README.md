@@ -21,6 +21,7 @@ pytest -q
 PYTHONPATH=src python3 -m reef_tank_biotope.cli demo
 PYTHONPATH=src python3 -m reef_tank_biotope.cli bench --items 240 --batches 12
 PYTHONPATH=src python3 -m reef_tank_biotope.cli fault-replay
+PYTHONPATH=src python3 -m reef_tank_biotope.cli cleanup-holds --tank atoll-lagoon-01
 ```
 
 启动本地 HTTP API 服务（默认绑定 `127.0.0.1:8080`）：
@@ -49,10 +50,11 @@ PYTHONPATH=src python3 -m reef_tank_biotope.cli serve --host 127.0.0.1 --port 80
 
 - `GET /healthz`：服务存活与 SQLite 日志模式检查。
 - `GET /routes`：返回已注册路由清单。
-- `POST /api/v1/reef/commit`：提交一个展区珊瑚群落微批周期，执行因果过滤、精确归约、异常门控与乐观并发落盘。
+- `POST /api/v1/reef/commit`：提交一个展区珊瑚群落微批周期，执行因果过滤、精确归约、异常门控与乐观并发落盘；客户端应回传 `GET /revisions` 观测到的 `expected_revision` 与 `expected_fence_epoch`（别名 `fence_epoch`），回滚后的旧围栏写入会被 `409` 拦截；同一 `idempotency_key` 对已作废（`rolled_back`/`retracted`）批次的重复执行返回 `409 CommitVoidedError` 而非成功回执，且不会二次入账。
 - `GET /api/v1/reef/revisions?tank_id=<id>`：查询指定珊瑚缸当前活跃版本、历史检查点与隔离/撤回挂起记录。
 - `POST /api/v1/reef/rollback`：将指定珊瑚缸原子回滚至目标检查点并递增围栏纪元，隔离所有未完成旧累加器。
 - `POST /api/v1/reef/retract`：按幂等键撤回迟到或异常群落分片，并通过精确有理数减法更新活跃摘要。
+- `POST /api/v1/reef/holds/cleanup`（别名 `/holds/release`）：软释放绑定到回滚失效版本（`is_active=0` 或版本行缺失）的失效挂起单，保留有效分支上的检疫隔离；操作原子、幂等且与挂起单数线性相关。
 
 ## 后续迭代方向
 

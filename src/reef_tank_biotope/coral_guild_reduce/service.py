@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from fractions import Fraction
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from reef_tank_biotope.coral_guild_reduce.contracts import (
     QUANT_SCALE,
@@ -75,14 +75,70 @@ class CoralGuildReducer:
         )
 
     def reduce_to_accumulators(self, colonies: Iterable[NormalizedColony]) -> dict[str, QuantizedGuildAccumulator]:
-        accumulators: dict[str, QuantizedGuildAccumulator] = {}
+        """Reduce colonies into per-guild exact accumulators.
+
+        The quantized scalar terms share a fixed denominator ``scale`` and each
+        weight-bearing term is a product of two quantized values (denominator
+        ``scale**2``). Rolling those integer numerators up per guild and
+        materializing the canonical ``Fraction`` once at the end is algebraically
+        identical to merging one :class:`QuantizedGuildAccumulator` per colony
+        (same canonical rationals, hence identical SHA-256 digests), but avoids
+        thousands of intermediate Fraction constructions and gcd reductions at
+        extreme scale.
+        """
+        scale = self._scale
+        rolling: dict[str, dict[str, Any]] = {}
         for colony in colonies:
             if colony.specimen_weight <= 0.0:
                 continue
-            item = self._from_single(colony)
-            prev = accumulators.get(colony.guild_id)
-            accumulators[colony.guild_id] = item if prev is None else self.merge_guild_pair(prev, item)
-        return dict(sorted(accumulators.items()))
+            gid = colony.guild_id
+            state = rolling.get(gid)
+            feature_dim = len(colony.rank_features)
+            if state is None:
+                state = {
+                    "count": 0,
+                    "weight_num": 0,
+                    "score_num": 0,
+                    "affinity_num": 0,
+                    "thermal_num": 0,
+                    "allelopathy_num": 0,
+                    "feature_nums": [0] * feature_dim,
+                    "feature_dim": feature_dim,
+                }
+                rolling[gid] = state
+            elif state["feature_dim"] != feature_dim:
+                raise ValueError(
+                    f"Feature dim mismatch for {gid!r}: {state['feature_dim']} != {feature_dim}"
+                )
+
+            weight_num = round(colony.specimen_weight * scale)
+            state["count"] += 1
+            state["weight_num"] += weight_num
+            state["score_num"] += round(colony.aligned_score * scale) * weight_num
+            state["affinity_num"] += round(colony.biotope_affinity * scale) * weight_num
+            state["thermal_num"] += round(colony.thermal_stress * scale) * weight_num
+            state["allelopathy_num"] += round(colony.allelopathy_score * scale) * weight_num
+            for idx, feature_value in enumerate(colony.rank_features):
+                state["feature_nums"][idx] += round(feature_value * scale) * weight_num
+
+        squared_scale = scale * scale
+        accumulators: dict[str, QuantizedGuildAccumulator] = {}
+        for gid in sorted(rolling):
+            state = rolling[gid]
+            accumulators[gid] = QuantizedGuildAccumulator(
+                guild_id=gid,
+                active_count=state["count"],
+                total_weight=Fraction(state["weight_num"], scale),
+                weighted_score_sum=Fraction(state["score_num"], squared_scale),
+                weighted_affinity_sum=Fraction(state["affinity_num"], squared_scale),
+                weighted_thermal_sum=Fraction(state["thermal_num"], squared_scale),
+                weighted_allelopathy_sum=Fraction(state["allelopathy_num"], squared_scale),
+                weighted_feature_sums=tuple(
+                    Fraction(num, squared_scale) for num in state["feature_nums"]
+                ),
+                feature_dim=state["feature_dim"],
+            )
+        return accumulators
 
     def merge_accumulator_maps(self, *maps: Mapping[str, QuantizedGuildAccumulator]) -> dict[str, QuantizedGuildAccumulator]:
         merged: dict[str, QuantizedGuildAccumulator] = {}
